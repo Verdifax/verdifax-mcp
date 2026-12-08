@@ -43,11 +43,22 @@ def refuse_hidden_characters(value: Any, field: str) -> None:
             refuse_hidden_characters(item, f"{field}.{key}")
 
 
+# Below 2**53 every whole number a float holds is exact, and Go and
+# JavaScript write it with no fraction, as this server does.
+_EXACT_WHOLE_LIMIT = 2**53
+
+
 def sorted_deep(value: Any) -> Any:
+    """The value with keys sorted, and every whole-number float written as an
+    integer: 1.0 becomes 1, as the Go and TypeScript servers send it. The
+    Verdifax server reads integer fields such as session_age_seconds as
+    integers and refuses 1.0."""
     if isinstance(value, dict):
         return {k: sorted_deep(value[k]) for k in sorted(value)}
     if isinstance(value, list):
         return [sorted_deep(v) for v in value]
+    if isinstance(value, float) and value.is_integer() and abs(value) < _EXACT_WHOLE_LIMIT:
+        return int(value)
     return value
 
 

@@ -7,8 +7,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import { checkFeedKey } from "../dist/api.js";
+import { Redactor } from "../dist/clean.js";
 import { loadConfig } from "../dist/config.js";
-import { StartupError } from "../dist/errors.js";
+import { StartupError, ToolError } from "../dist/errors.js";
 import { prepare } from "../dist/startup.js";
 import {
   connect, config, fakeAPI, fakeVerifier, keyCheck, parseResult, readJSON, workdir,
@@ -227,6 +229,67 @@ test("no secret leaves the server: not in answers, errors, verifier output or th
     assert.equal(childEnv, "", "no VERDIFAX_ variable reached the verifier");
   } finally {
     for (const k of ["FAKE_VERIFY_ARGS_FILE", "FAKE_VERIFY_STDERR", "VERDIFAX_API_KEY", "VERDIFAX_FEED_KEY"]) delete process.env[k];
+    await api.close();
+  }
+});
+
+test("E-mcp-grant-04: the grants line names only the member-key tools it limits", async () => {
+  const api = await fakeAPI((e) => keyCheck(e, { "X-Verdifax-Allowed-Tools": "get_record, list_records" }) ?? { status: 200, body: { ok: true, events: [], next_after: 0, has_more: false } });
+  try {
+    const { config: cfg, grants } = await prepare({ VERDIFAX_BASE_URL: api.baseURL, VERDIFAX_API_KEY: MEMBER_KEY, VERDIFAX_FEED_KEY: FEED_KEY });
+    const { client } = await connect({ config: cfg, grants });
+    const instructions = client.getInstructions();
+    assert.ok(!instructions.includes("Tools outside that list are refused"), instructions);
+    assert.ok(instructions.includes("that uses the member key (VERDIFAX_API_KEY) is refused here before any request"), instructions);
+    assert.ok(instructions.includes("does not limit the tools that use the feed key, the local verifier or no key"), instructions);
+    const notGranted = {
+      read_feed: {},
+      list_pending_signoffs: {},
+      prepare_signoff: { kind: "record", run_id: 1, digest: "c".repeat(64), decision: "approve" },
+    };
+    for (const [name, args] of Object.entries(notGranted)) {
+      const res = await client.callTool({ name, arguments: args });
+      assert.ok(!(res.isError && res.content[0].text.includes("did not grant")), name);
+    }
+    const refused = await client.callTool({ name: "test_policy", arguments: { inputs: {}, document_hash: "d".repeat(64) } });
+    assert.ok(refused.isError && parseResult(refused).error.includes("did not grant test_policy"));
+  } finally {
+    await api.close();
+  }
+});
+
+test("D-connector-02: the real server's owner-key text is named as an owner key", async () => {
+  // The text of verdifax-orchestrator internal/auth/auth.go errOwnerKeyCannotRun.
+  const realServerText = "an account owner key manages the account and cannot use this route; use a member key, or the /account routes";
+  const api = await fakeAPI(() => ({ status: 403, body: { ok: false, error: realServerText } }));
+  try {
+    await assert.rejects(prepare({ VERDIFAX_BASE_URL: api.baseURL, VERDIFAX_API_KEY: OWNER_KEY }), (err) => {
+      assert.ok(err instanceof StartupError);
+      assert.match(err.message, /^VERDIFAX_API_KEY is an account owner key\./);
+      return true;
+    });
+    await assert.rejects(checkFeedKey(fetch, api.baseURL, OWNER_KEY, new Redactor([])), (err) => {
+      assert.ok(err instanceof StartupError);
+      assert.match(err.message, /^VERDIFAX_FEED_KEY is an account owner key\./);
+      return true;
+    });
+  } finally {
+    await api.close();
+  }
+});
+
+test("E-mcp-clean-12: two keys that read the same once cleaned are refused, never silently merged", async () => {
+  const redactor = new Redactor([MEMBER_KEY]);
+  for (const data of [{ "a\u200b": "first", a: "second" }, { nested: [{ "b\u202e": 1, b: 2 }] }, { [MEMBER_KEY]: "one", vfx_0123456789ab: "two" }]) {
+    assert.throws(() => redactor.value(data), (err) => err instanceof ToolError && err.message.includes("two keys that read the same"));
+  }
+  assert.deepEqual(redactor.value({ a: "first", "b\u200b": "second" }), { a: "first", b: "second" });
+  const api = await fakeAPI((e) => (e.path === "/runs/7/artifacts" ? { status: 200, body: '{"a\\u200b":"first","a":"second"}' } : keyCheck(e)));
+  try {
+    const { client } = await connect({ config: config({ baseURL: api.baseURL, apiKey: MEMBER_KEY }), grants: { grantedTools: null } });
+    const res = await client.callTool({ name: "get_record", arguments: { run_id: 7 } });
+    assert.ok(res.isError && parseResult(res).error.includes('two keys that read the same, "a"'), JSON.stringify(res));
+  } finally {
     await api.close();
   }
 });

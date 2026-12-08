@@ -21,7 +21,7 @@ import (
 // test reaches api.verdifax.com or any paid service.
 
 const (
-	ownerError = "an account owner key manages the account and cannot run or read runs itself; use a member key, or the /account routes"
+	ownerError = "an account owner key manages the account and cannot use this route; use a member key, or the /account routes"
 	feedError  = "a feed key reads the account's signal feed at GET /signals and nothing else"
 )
 

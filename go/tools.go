@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"time"
 
@@ -40,11 +42,13 @@ func feedClient(rt runtimeInfo) (*verdifax.Client, error) {
 	return verdifax.NewClient(verdifax.Config{BaseURL: rt.cfg.BaseURL, APIKey: rt.cfg.FeedKey, UserAgent: UserAgent})
 }
 
-// sdkError turns an SDK error into a plain tool error.
-func sdkError(err error) error {
+// sdkError turns an SDK error into a plain tool error. A request that never
+// reached the API is named as seal_decision names it.
+func sdkError(err error, baseURL string) error {
 	var apiErr *verdifax.APIError
 	var authErr *verdifax.AuthError
 	var notFound *verdifax.NotFoundError
+	var transportErr *url.Error
 	switch {
 	case errors.As(err, &apiErr):
 		return toolErr(fmt.Sprintf("The Verdifax API answered HTTP %d: %s", apiErr.Status, apiErr.Message))
@@ -52,6 +56,8 @@ func sdkError(err error) error {
 		return toolErr(fmt.Sprintf("The Verdifax API answered HTTP %d: %s", authErr.Status, authErr.Message))
 	case errors.As(err, &notFound):
 		return toolErr("The Verdifax API answered HTTP 404: " + notFound.Message)
+	case errors.As(err, &transportErr):
+		return toolErr("The Verdifax API at " + baseURL + " could not be reached")
 	}
 	return toolErr(err.Error())
 }
@@ -81,7 +87,10 @@ func getRecord(ctx context.Context, args map[string]any, rt runtimeInfo) (map[st
 	runID := wholeNumber(args["run_id"])
 	data, getErr := client.GetRunArtifacts(ctx, runID)
 	if getErr != nil {
-		return nil, sdkError(getErr)
+		return nil, sdkError(getErr, rt.cfg.BaseURL)
+	}
+	if len(data) > contract.Implementation.Limits.MaxAnswerBytes {
+		return nil, toolErr("The Verdifax API's answer is larger than this server accepts")
 	}
 	var record map[string]any
 	if json.Unmarshal(data, &record) != nil || record == nil {
@@ -96,11 +105,14 @@ func listRecords(ctx context.Context, args map[string]any, rt runtimeInfo) (map[
 		return nil, clientErr
 	}
 	limit, offset := intArg(args, "limit", 20), intArg(args, "offset", 0)
-	runs, total, listErr := client.ListRuns(ctx, &verdifax.ListRunsParams{Limit: int(limit), Offset: int(offset)})
+	// ListRunsPage keeps a missing total as nil, which the contract gives
+	// as null, as the Python and TypeScript servers do (E-mcp-par-15).
+	page, listErr := client.ListRunsPage(ctx, &verdifax.ListRunsParams{Limit: int(limit), Offset: int(offset)})
 	if listErr != nil {
-		return nil, sdkError(listErr)
+		return nil, sdkError(listErr, rt.cfg.BaseURL)
 	}
-	listed, plainErr := plain(runs)
+	total := page.Total
+	listed, plainErr := plain(page.Runs)
 	if plainErr != nil {
 		return nil, plainErr
 	}
@@ -118,7 +130,7 @@ func readFeed(ctx context.Context, args map[string]any, rt runtimeInfo) (map[str
 	after, limit := intArg(args, "after", 0), intArg(args, "limit", 100)
 	page, getErr := client.GetSignals(ctx, &verdifax.GetSignalsOptions{After: after, Limit: int(limit)})
 	if getErr != nil {
-		return nil, sdkError(getErr)
+		return nil, sdkError(getErr, rt.cfg.BaseURL)
 	}
 	events, plainErr := plain(page.Events)
 	if plainErr != nil {
@@ -152,7 +164,7 @@ func listPendingSignoffs(ctx context.Context, _ map[string]any, rt runtimeInfo) 
 		}
 		page, getErr := client.GetSignals(ctx, &verdifax.GetSignalsOptions{After: after, Limit: limit})
 		if getErr != nil {
-			return nil, sdkError(getErr)
+			return nil, sdkError(getErr, rt.cfg.BaseURL)
 		}
 		pages++
 		events = append(events, page.Events...)
@@ -197,7 +209,7 @@ func getSignoffs(ctx context.Context, args map[string]any, rt runtimeInfo) (map[
 	runID := wholeNumber(args["run_id"])
 	list, getErr := client.GetSignOffs(ctx, runID, nil)
 	if getErr != nil {
-		return nil, sdkError(getErr)
+		return nil, sdkError(getErr, rt.cfg.BaseURL)
 	}
 	signoffs, plainErr := plain(list)
 	if plainErr != nil {
@@ -236,7 +248,7 @@ func testPolicy(ctx context.Context, args map[string]any, rt runtimeInfo) (map[s
 	}
 	result, testErr := client.TestPolicy(ctx, req)
 	if testErr != nil {
-		return nil, sdkError(testErr)
+		return nil, sdkError(testErr, rt.cfg.BaseURL)
 	}
 	return map[string]any{
 		"sealed":        false,
@@ -294,11 +306,16 @@ func sealDecision(ctx context.Context, args map[string]any, rt runtimeInfo) (map
 		recordHash = h
 	}
 	var runID any
-	if n, ok := result["run_id"].(float64); ok {
+	if n, ok := result["run_id"].(float64); ok && n >= 1 && n == math.Trunc(n) {
 		runID = int64(n)
 	}
+	if answer.status == http.StatusOK && runID == nil {
+		return nil, toolErr("The Verdifax API did not answer with a run result")
+	}
+	// completed only when the server answered 200 and its answer names no
+	// other outcome; a halted or refused run is not_completed.
 	outcome := "completed"
-	if answer.status != http.StatusOK {
+	if said, present := result["outcome"]; answer.status != http.StatusOK || present && said != nil && said != "completed" {
 		outcome = "not_completed"
 	}
 	return map[string]any{

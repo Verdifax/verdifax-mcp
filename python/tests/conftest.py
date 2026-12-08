@@ -23,7 +23,7 @@ from verdifax_mcp.server import Grants, create_server
 REPO = Path(__file__).resolve().parents[2]
 TESTDATA = REPO / "testdata"
 
-OWNER_ERROR = "an account owner key manages the account and cannot run or read runs itself; use a member key, or the /account routes"
+OWNER_ERROR = "an account owner key manages the account and cannot use this route; use a member key, or the /account routes"
 FEED_ERROR = "a feed key reads the account's signal feed at GET /signals and nothing else"
 MEMBER_KEY = "vfx_" + "1a" * 24
 FEED_KEY = "vfx_" + "2b" * 24

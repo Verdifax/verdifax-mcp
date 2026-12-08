@@ -87,14 +87,11 @@ async def run_program(path: str, args: list[str]) -> tuple[int, str, str]:
     return proc.returncode, b"".join(out).decode("utf-8", errors="replace"), b"".join(err).decode("utf-8", errors="replace")
 
 
-_versions: dict[str, str] = {}
-
-
 async def verifier_version(path: str) -> str:
-    if path not in _versions:
-        code, out, _ = await run_program(path, ["--version"])
-        _versions[path] = out.strip() if code == 0 else "unknown"
-    return _versions[path]
+    """Asks the program for its version on every check, so the answer names
+    the program that ran even when it was replaced while this server runs."""
+    code, out, _ = await run_program(path, ["--version"])
+    return out.strip() if code == 0 else "unknown"
 
 
 def verifier_arguments(rules: list, args: Mapping[str, Any], workdir: Optional[str]) -> list[str]:

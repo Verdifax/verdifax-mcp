@@ -125,7 +125,14 @@ func NewServer(cfg *Config, grants Grants) *mcp.Server {
 			if plainErr != nil {
 				return failure("The tool failed: " + plainErr.Error()), nil
 			}
-			cleaned := redactor.Value(decoded)
+			cleaned, cleanErr := redactor.Value(decoded)
+			if cleanErr != nil {
+				var te *ToolError
+				if errors.As(cleanErr, &te) {
+					return failure(te.Message), nil
+				}
+				return failure("The tool failed: " + cleanErr.Error()), nil
+			}
 			if err := resolved[name].output.Validate(cleaned); err != nil {
 				return failure(fmt.Sprintf("This server built an answer its contract does not allow: %v", err)), nil
 			}

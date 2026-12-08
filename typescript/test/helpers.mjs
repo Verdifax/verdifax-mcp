@@ -18,7 +18,7 @@ export const REPO = join(here, "..", "..");
 export const TESTDATA = join(REPO, "testdata");
 
 export const OWNER_ERROR =
-  "an account owner key manages the account and cannot run or read runs itself; use a member key, or the /account routes";
+  "an account owner key manages the account and cannot use this route; use a member key, or the /account routes";
 export const FEED_ERROR = "a feed key reads the account's signal feed at GET /signals and nothing else";
 
 export const MEMBER_KEY = "vfx_" + "1a".repeat(24);

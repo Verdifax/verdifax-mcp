@@ -56,14 +56,16 @@ func childEnvironment(env []string) []string {
 	return out
 }
 
-// cappedBuffer drops output past the shared limit and remembers that it
-// did, so the run is refused once the program has finished.
+// cappedBuffer drops output past the shared limit, remembers that it did and
+// stops the program at once, so the run is refused without waiting for the
+// program to finish.
 type cappedBuffer struct {
 	buf   bytes.Buffer
 	total *int
 	limit int
 	mu    *sync.Mutex
 	over  *bool
+	stop  func()
 }
 
 func (c *cappedBuffer) Write(p []byte) (int, error) {
@@ -71,7 +73,10 @@ func (c *cappedBuffer) Write(p []byte) (int, error) {
 	defer c.mu.Unlock()
 	*c.total += len(p)
 	if *c.total > c.limit {
-		*c.over = true
+		if !*c.over {
+			*c.over = true
+			c.stop()
+		}
 		return len(p), nil
 	}
 	return c.buf.Write(p)
@@ -81,20 +86,29 @@ func runProgram(ctx context.Context, path string, args []string) (int, string, s
 	v := contract.Implementation.Verifier
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(v.TimeoutSeconds)*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, path, args...)
+	// Cancelling the context kills the program. Output it already wrote
+	// keeps draining for at most WaitDelay, so a child it started that
+	// still holds the pipes cannot hold this call open.
+	stopped, stop := context.WithCancel(ctx)
+	defer stop()
+	cmd := exec.CommandContext(stopped, path, args...)
 	cmd.Env = childEnvironment(os.Environ())
+	cmd.WaitDelay = 2 * time.Second
 	var total int
 	var mu sync.Mutex
 	var over bool
-	stdout := &cappedBuffer{total: &total, limit: v.MaxOutputBytes, mu: &mu, over: &over}
-	stderr := &cappedBuffer{total: &total, limit: v.MaxOutputBytes, mu: &mu, over: &over}
+	stdout := &cappedBuffer{total: &total, limit: v.MaxOutputBytes, mu: &mu, over: &over, stop: stop}
+	stderr := &cappedBuffer{total: &total, limit: v.MaxOutputBytes, mu: &mu, over: &over, stop: stop}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	runErr := cmd.Run()
+	mu.Lock()
+	tooMuch := over
+	mu.Unlock()
+	if tooMuch {
+		return 0, "", "", toolErr("verdifax-verify printed more than this server accepts")
+	}
 	if ctx.Err() == context.DeadlineExceeded {
 		return 0, "", "", toolErr(fmt.Sprintf("verdifax-verify did not finish within %d seconds", v.TimeoutSeconds))
-	}
-	if over {
-		return 0, "", "", toolErr("verdifax-verify printed more than this server accepts")
 	}
 	var exitErr *exec.ExitError
 	switch {
@@ -106,24 +120,15 @@ func runProgram(ctx context.Context, path string, args []string) (int, string, s
 	return 0, "", "", toolErr("verdifax-verify could not be started")
 }
 
-var (
-	versionMu sync.Mutex
-	versions  = map[string]string{}
-)
-
+// verifierVersion asks the program for its version on every check, so the
+// answer names the program that ran even when it was replaced while this
+// server runs.
 func verifierVersion(ctx context.Context, path string) string {
-	versionMu.Lock()
-	defer versionMu.Unlock()
-	if v, ok := versions[path]; ok {
-		return v
-	}
 	code, out, _, err := runProgram(ctx, path, []string{"--version"})
-	version := "unknown"
 	if err == nil && code == 0 {
-		version = strings.TrimSpace(out)
+		return strings.TrimSpace(out)
 	}
-	versions[path] = version
-	return version
+	return "unknown"
 }
 
 // verifierArguments are the arguments for the verifier, in the contract's

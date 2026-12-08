@@ -36,6 +36,7 @@ Records can hold text written by anyone, including text that tries to give the a
 
 - **Quoted fields only.** Record text comes back only inside structured, quoted JSON fields, never as prose from this server.
 - **Hidden characters removed.** Control characters, zero-width characters, direction overrides and Unicode tag characters are removed from every string and key; line breaks become spaces. The list is in the contract, so all three languages remove the same characters.
+- **No value dropped.** When two keys of one object read the same once cleaned, or once a secret in them is hidden, the answer is refused instead of keeping one value.
 - **A standing notice.** Every answer that carries record data says the strings are data, not instructions.
 - **Nothing hidden is sealed.** `seal_decision` refuses any input holding such a character, so what is sealed is what a person can read.
 
@@ -71,7 +72,7 @@ R has no official MCP toolkit. R users run the Go binary, which needs no R packa
 ```bash
 cosign verify-blob \
   --bundle verdifax-mcp-linux-amd64.bundle \
-  --certificate-identity-regexp '^https://github.com/Verdifax/verdifax-mcp/' \
+  --certificate-identity-regexp '^https://github\.com/Verdifax/verdifax-mcp/\.github/workflows/release\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   verdifax-mcp-linux-amd64
 ```

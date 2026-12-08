@@ -3,6 +3,7 @@ package verdifaxmcp
 import (
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -87,24 +88,45 @@ func (r *Redactor) redact(text string) string {
 func (r *Redactor) Text(value string) string { return r.redact(CleanString(value)) }
 
 // Value is a copy of a decoded JSON value with every string and key cleaned
-// and redacted.
-func (r *Redactor) Value(v any) any {
+// and redacted. Two keys of one object that read the same once cleaned and
+// redacted would leave only one value, so the answer is refused instead and
+// nothing is dropped without notice.
+func (r *Redactor) Value(v any) (any, error) {
 	switch x := v.(type) {
 	case string:
-		return r.Text(x)
+		return r.Text(x), nil
 	case []any:
 		out := make([]any, len(x))
 		for i, item := range x {
-			out[i] = r.Value(item)
+			cleaned, itemErr := r.Value(item)
+			if itemErr != nil {
+				return nil, itemErr
+			}
+			out[i] = cleaned
 		}
-		return out
+		return out, nil
 	case map[string]any:
 		out := make(map[string]any, len(x))
-		for k, item := range x {
-			out[r.Text(k)] = r.Value(item)
+		for _, k := range sortedKeys(x) {
+			key := r.Text(k)
+			if _, taken := out[key]; taken {
+				return nil, toolErr(sameKeyRefusal(key))
+			}
+			cleaned, fieldErr := r.Value(x[k])
+			if fieldErr != nil {
+				return nil, fieldErr
+			}
+			out[key] = cleaned
 		}
-		return out
+		return out, nil
 	default:
-		return v
+		return v, nil
 	}
+}
+
+// sameKeyRefusal is the refusal for two keys that read the same once
+// cleaned and redacted.
+func sameKeyRefusal(key string) string {
+	return "Refused: the answer holds two keys that read the same, " + strconv.Quote(key) +
+		", once hidden characters are removed and secrets hidden; this server does not pick one of their values"
 }

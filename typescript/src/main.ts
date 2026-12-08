@@ -29,7 +29,8 @@ async function main(): Promise<void> {
       token: config.httpToken,
       newServer: () => createServer({ config, grants }),
     });
-    process.stderr.write(`verdifax-mcp: listening on http://${parsed.host}:${parsed.port}${contract.implementation.http_mode.path}\n`);
+    const host = parsed.host.includes(":") ? `[${parsed.host}]` : parsed.host;
+    process.stderr.write(`verdifax-mcp: listening on http://${host}:${parsed.port}${contract.implementation.http_mode.path}\n`);
     return;
   }
   await createServer({ config, grants }).connect(new StdioServerTransport());

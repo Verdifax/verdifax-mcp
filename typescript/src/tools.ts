@@ -42,8 +42,12 @@ function feedClient(rt: Runtime): VerdifaxClient {
   return new VerdifaxClient({ baseURL: rt.config.baseURL, apiKey: rt.config.feedKey, userAgent: USER_AGENT });
 }
 
-/** Runs an SDK call and turns its errors into plain tool errors. */
-async function sdk<T>(call: () => Promise<T>): Promise<T> {
+// The Verdifax SDK's prefix for a request that never reached the API.
+const TRANSPORT_PREFIX = "verdifax: HTTP transport:";
+
+/** Runs an SDK call and turns its errors into plain tool errors. A request
+ *  that never reached the API is named as seal_decision names it. */
+async function sdk<T>(call: () => Promise<T>, rt: Runtime): Promise<T> {
   try {
     return await call();
   } catch (err) {
@@ -51,6 +55,9 @@ async function sdk<T>(call: () => Promise<T>): Promise<T> {
       throw new ToolError(`The Verdifax API answered HTTP ${err.status}: ${err.message}`);
     }
     if (err instanceof NotFoundError) throw new ToolError(`The Verdifax API answered HTTP 404: ${err.message}`);
+    if (err instanceof VerdifaxError && err.message.startsWith(TRANSPORT_PREFIX)) {
+      throw new ToolError(`The Verdifax API at ${rt.config.baseURL} could not be reached`);
+    }
     if (err instanceof VerdifaxError) throw new ToolError(err.message);
     throw err;
   }
@@ -74,7 +81,10 @@ function asArray(value: unknown, what: string): unknown[] {
 
 async function getRecord(args: Record<string, unknown>, rt: Runtime) {
   const runId = Number(args.run_id);
-  const text = await sdk(() => memberClient(rt).getRunArtifacts(runId));
+  const text = await sdk(() => memberClient(rt).getRunArtifacts(runId), rt);
+  if (Buffer.byteLength(text, "utf8") > contract.implementation.limits.max_answer_bytes) {
+    throw new ToolError("The Verdifax API's answer is larger than this server accepts");
+  }
   let record: unknown;
   try {
     record = JSON.parse(text);
@@ -87,7 +97,7 @@ async function getRecord(args: Record<string, unknown>, rt: Runtime) {
 async function listRecords(args: Record<string, unknown>, rt: Runtime) {
   const limit = typeof args.limit === "number" ? args.limit : 20;
   const offset = typeof args.offset === "number" ? args.offset : 0;
-  const page = await sdk(() => memberClient(rt).listRuns({ limit, offset }));
+  const page = await sdk(() => memberClient(rt).listRuns({ limit, offset }), rt);
   const total = (page as { total?: unknown }).total;
   return {
     runs: asArray(plain(page.runs), "a list of runs"),
@@ -101,7 +111,7 @@ async function listRecords(args: Record<string, unknown>, rt: Runtime) {
 async function readFeed(args: Record<string, unknown>, rt: Runtime) {
   const after = typeof args.after === "number" ? args.after : 0;
   const limit = typeof args.limit === "number" ? args.limit : 100;
-  const page = plain(await sdk(() => feedClient(rt).getSignals({ after, limit }))) as Record<string, unknown>;
+  const page = plain(await sdk(() => feedClient(rt).getSignals({ after, limit }), rt)) as Record<string, unknown>;
   return {
     after,
     events: asArray(page.events ?? [], "a list of events"),
@@ -124,7 +134,7 @@ async function listPendingSignoffs(_args: Record<string, unknown>, rt: Runtime) 
         `The feed holds more than ${maxPages * limit} events; this tool does not answer from part of a feed`,
       );
     }
-    const page = await sdk(() => client.getSignals({ after, limit }));
+    const page = await sdk(() => client.getSignals({ after, limit }), rt);
     pages += 1;
     const batch = (page.events ?? []) as unknown[];
     events.push(...batch);
@@ -134,7 +144,7 @@ async function listPendingSignoffs(_args: Record<string, unknown>, rt: Runtime) 
     if (typeof next !== "number" || next <= after) throw new ToolError("The Verdifax API's feed page names no next place");
     after = next;
   }
-  const runIds = await sdk(async () => pendingSignOffs(events as Parameters<typeof pendingSignOffs>[0]));
+  const runIds = await sdk(async () => pendingSignOffs(events as Parameters<typeof pendingSignOffs>[0]), rt);
   return {
     run_ids: runIds,
     events_read: events.length,
@@ -147,7 +157,7 @@ async function listPendingSignoffs(_args: Record<string, unknown>, rt: Runtime) 
 
 async function getSignoffs(args: Record<string, unknown>, rt: Runtime) {
   const runId = Number(args.run_id);
-  const list = await sdk(() => memberClient(rt).getSignOffs(runId));
+  const list = await sdk(() => memberClient(rt).getSignOffs(runId), rt);
   return { run_id: runId, signoffs: asArray(plain(list), "a list of sign-offs"), data_notice: NOTICE };
 }
 
@@ -162,7 +172,13 @@ async function testPolicy(args: Record<string, unknown>, rt: Runtime) {
     if (statSync(path).size > contract.implementation.limits.max_policy_document_bytes) {
       throw new ToolError("document_path is larger than 1 MB");
     }
-    document = readFileSync(path, "utf8");
+    try {
+      // A fatal decoder refuses bad bytes instead of replacing them, which
+      // would test a policy that is not the file. The BOM is kept, as before.
+      document = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(readFileSync(path));
+    } catch {
+      throw new ToolError("document_path is not valid UTF-8, so it could not be sent unchanged");
+    }
   }
   const result = await sdk(() =>
     client.testPolicy({
@@ -170,6 +186,7 @@ async function testPolicy(args: Record<string, unknown>, rt: Runtime) {
       ...(document !== undefined ? { document } : { documentHash: String(args.document_hash) }),
       ...(args.ai_output_declared === true ? { aiOutputDeclared: true } : {}),
     }),
+    rt,
   );
   return {
     sealed: false,
@@ -200,11 +217,17 @@ async function sealDecision(args: Record<string, unknown>, rt: Runtime) {
   }
   const body2 = asObject(answer.body, "a run result");
   const recordHash = typeof body2.record_hash === "string" && body2.record_hash !== "" ? body2.record_hash : null;
+  const runId = Number.isSafeInteger(body2.run_id) && (body2.run_id as number) >= 1 ? (body2.run_id as number) : null;
+  if (answer.status === 200 && runId === null) throw new ToolError("The Verdifax API did not answer with a run result");
+  // completed only when the server answered 200 and its answer names no other
+  // outcome; a halted or refused run is not_completed.
+  const said = body2.outcome;
+  const completed = answer.status === 200 && (said === undefined || said === null || said === "completed");
   return {
     sealed: recordHash !== null,
-    outcome: answer.status === 200 ? "completed" : "not_completed",
+    outcome: completed ? "completed" : "not_completed",
     http_status: answer.status,
-    run_id: typeof body2.run_id === "number" ? body2.run_id : null,
+    run_id: runId,
     record_hash: recordHash,
     signed: signedRequest !== null,
     signed_request: signedRequest,

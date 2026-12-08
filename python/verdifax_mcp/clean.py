@@ -7,10 +7,12 @@ configured secret is replaced. Cleaning runs before redaction, so a secret
 split by a hidden character is still caught.
 """
 
+import json
 import re
 from typing import Any, Iterable, Optional
 
 from .contract import IMPL
+from .errors import ToolError
 
 _CLEAN = IMPL["text_cleaning"]
 _SPACE = [tuple(r) for r in _CLEAN["replace_with_space"]]
@@ -57,11 +59,29 @@ class Redactor:
         return self.redact(clean_string(value))
 
     def value(self, data: Any) -> Any:
-        """A copy of a JSON value with every string and key cleaned and redacted."""
+        """A copy of a JSON value with every string and key cleaned and redacted.
+
+        Two keys of one object that read the same once cleaned and redacted
+        would leave only one value, so the answer is refused instead and
+        nothing is dropped without notice."""
         if isinstance(data, str):
             return self.text(data)
         if isinstance(data, list):
             return [self.value(v) for v in data]
         if isinstance(data, dict):
-            return {self.text(str(k)): self.value(v) for k, v in data.items()}
+            out: dict[str, Any] = {}
+            for k, v in data.items():
+                key = self.text(str(k))
+                if key in out:
+                    raise ToolError(same_key_refusal(key))
+                out[key] = self.value(v)
+            return out
         return data
+
+
+def same_key_refusal(key: str) -> str:
+    """The refusal for two keys that read the same once cleaned and redacted."""
+    return (
+        f"Refused: the answer holds two keys that read the same, {json.dumps(key, ensure_ascii=False)}, "
+        "once hidden characters are removed and secrets hidden; this server does not pick one of their values"
+    )

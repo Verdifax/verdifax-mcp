@@ -3,12 +3,14 @@
 import base64
 import hashlib
 import json
+import os
 import socket
 import threading
 import time
 
 import httpx
 import pytest
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from verdifax import request_signature_preimage_v2
 
@@ -276,3 +278,96 @@ def test_http_mode_serves_the_same_tools_and_checks_the_bearer_token() -> None:
         thread.join(timeout=5)
     with pytest.raises(StartupError):
         http_app(create_server(Config(base_url="http://127.0.0.1:9"), Grants()), "0.0.0.0", None)
+
+
+@pytest.mark.anyio
+async def test_case_e_mcp_vrec_23_replaced_verifier_names_the_new_version(workdir, tmp_path) -> None:
+    """E-mcp-vrec-23: a verifier replaced in place while the server runs; the
+    answer must name the version of the program that ran."""
+    path = tmp_path / "bin" / "verdifax-verify"
+    path.parent.mkdir()
+
+    def write(version: str) -> None:
+        new = path.with_suffix(".new")
+        new.write_text(f"#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'verdifax-verify version {version}'; exit 0; fi\necho '{{\"all_passed\":true}}'\n")
+        new.chmod(0o755)
+        new.replace(path)
+
+    write("0.44.0")
+    async with connect(Config(base_url="http://127.0.0.1:9", workdir=str(workdir), verifier_path=str(path))) as client:
+        first = (await client.call_tool("verify_record", {"path": "records/bundle.json"})).structured_content
+        write("0.45.0")
+        second = (await client.call_tool("verify_record", {"path": "records/bundle.json"})).structured_content
+    assert first["verifier"]["version"] == "verdifax-verify version 0.44.0"
+    assert second["verifier"]["version"] == "verdifax-verify version 0.45.0"
+
+
+@pytest.mark.anyio
+async def test_case_e_mcp_par_22_whole_number_floats_are_sent_as_integers(fake_api) -> None:
+    """E-mcp-par-22: session_age_seconds given as 1.0. The server reads it as
+    an integer and refuses 1.0 (HTTP 400), so the body must say 1, as the Go
+    and TypeScript servers send it, signed or not."""
+    api = fake_api(lambda e: (200, {"ok": True, "run_id": 5, "record_hash": "9" * 64}, {}) if e["path"] == "/execute" else key_check(e))
+    args = {**SEAL_ARGS, "attested_context": {"actor_id": "agent-7"}, "policy_context": {"session_age_seconds": 1.0, "mfa_satisfied": True}}
+    key = bytes.fromhex(read_json(TESTDATA / "seal-vector.json")["request_key_hex"])
+    for config in (Config(base_url=api.base_url, api_key=MEMBER_KEY), Config(base_url=api.base_url, api_key=MEMBER_KEY, request_key=key)):
+        async with connect(config) as client:
+            res = await client.call_tool("seal_decision", args)
+        assert not res.is_error, res
+        sent = json.loads(api.requests[-1]["body"])
+        text = sent.get("signed_request") or api.requests[-1]["body"]
+        assert '"session_age_seconds":1,' in text or '"session_age_seconds":1}' in text, text
+        assert '"session_age_seconds":1.0' not in text, text
+
+
+CANONICAL_PAYLOAD_HASH_FROM_SERVER = "d3626ac30a87e6f7a6428233b3c68299976865fa5508e4267c5415c76af7a772"
+
+
+def sealed_payload_hash_for_signature(request_signature: dict, envelope_payload_hash: str) -> str:
+    """The payload hash the fixed verifier puts in the version 2 preimage:
+    payload_text_hash when the record seals it, otherwise
+    envelope.payload_hash (shared design, cause 1)."""
+    return request_signature.get("payload_text_hash") or envelope_payload_hash
+
+
+@pytest.mark.anyio
+async def test_case_d_connector_21_non_canonical_json_signed_record_verifies(fake_api) -> None:
+    """D-connector-21 and E-mcp-seal-30 (Python connector): a signed
+    seal_decision whose payload_text is JSON not in canonical form. The
+    connector signs the exact text, so the record verifies only when the
+    server seals payload_text_hash and the verifier uses it. This builds the
+    record's request_signature as the fixed server seals it and checks the
+    signature the way the fixed verifier does. The end-to-end check against
+    the real server and verifier is
+    go/tools_test.go:TestCaseE_McpSeal30_ServerSealedBundlesPassTheVerifier,
+    which DEPENDS ON CAUSE 1. Set VERDIFAX_MCP_CAPTURE_DIR to write each exact
+    body for the server replay."""
+    seed = bytes.fromhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    public = Ed25519PrivateKey.from_private_bytes(seed).public_key()
+    for name, payload in (("json-noncanon", '{"b":1,"a":2}'), ("json-spaces", '{"a": 2, "b": 1}')):
+        api = fake_api(lambda e: (200, {"ok": True, "run_id": 1, "record_hash": "9" * 64}, {}) if e["path"] == "/execute" else key_check(e))
+        args = {"program_id": "a" * 64, "route_id": "route-signed", "registry_record_hash": "b" * 64, "payload_text": payload}
+        async with connect(Config(base_url=api.base_url, api_key=MEMBER_KEY, request_key=seed), client_info={"name": "Claude Code", "version": "2.9.0"}) as client:
+            res = await client.call_tool("seal_decision", args)
+        assert not res.is_error and res.structured_content["signed"] is True, res
+        sent_text = next(r for r in api.requests if r["path"] == "/execute")["body"]
+        if os.environ.get("VERDIFAX_MCP_CAPTURE_DIR"):
+            with open(os.path.join(os.environ["VERDIFAX_MCP_CAPTURE_DIR"], f"mcp-py-{name}.json"), "w", encoding="utf-8") as handle:
+                handle.write(sent_text)
+        sent = json.loads(sent_text)
+        assert json.loads(sent["signed_request"])["payload_text"] == payload
+        sealed = {
+            **sent["request_signature"],
+            "body_hash": hashlib.sha256(sent["signed_request"].encode()).hexdigest(),
+            "payload_text_hash": hashlib.sha256(payload.encode()).hexdigest(),
+        }
+
+        def preimage(payload_hash: str) -> bytes:
+            return request_signature_preimage_v2(
+                sealed["body_hash"], payload_hash, args["program_id"], args["route_id"], args["registry_record_hash"], "", None, sealed["signed_at"], sealed["nonce"],
+            )
+
+        signature = base64.b64decode(sealed["signature"])
+        public.verify(signature, preimage(sealed_payload_hash_for_signature(sealed, CANONICAL_PAYLOAD_HASH_FROM_SERVER)))
+        with pytest.raises(InvalidSignature):
+            public.verify(signature, preimage(CANONICAL_PAYLOAD_HASH_FROM_SERVER))

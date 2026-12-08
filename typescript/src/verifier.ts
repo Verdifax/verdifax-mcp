@@ -90,15 +90,11 @@ export function runProgram(path: string, args: string[]): Promise<VerifierRun> {
   });
 }
 
-const versions = new Map<string, string>();
-
+/** Asks the program for its version on every check, so the answer names the
+ *  program that ran even when it was replaced while this server runs. */
 export async function verifierVersion(path: string): Promise<string> {
-  const known = versions.get(path);
-  if (known !== undefined) return known;
   const run = await runProgram(path, ["--version"]);
-  const version = run.exitCode === 0 ? run.stdout.trim() : "unknown";
-  versions.set(path, version);
-  return version;
+  return run.exitCode === 0 ? run.stdout.trim() : "unknown";
 }
 
 /** The arguments for the verifier, in the contract's order. */

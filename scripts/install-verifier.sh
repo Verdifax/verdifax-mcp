@@ -7,8 +7,10 @@
 #      which shows the download is whole. The checksum comes from the same
 #      release, so on its own it does not show who built the binary.
 #   2. Sigstore: cosign verifies the release's Sigstore bundle, which shows
-#      the binary was signed by the verdifax-verify repository's GitHub
-#      Actions identity and recorded on the public Sigstore log.
+#      the binary was signed by the verdifax-verify repository's release
+#      workflow (.github/workflows/release.yml) run for this exact tag, and
+#      recorded on the public Sigstore log. No other workflow, branch or tag
+#      of that repository is accepted.
 #
 # usage: scripts/install-verifier.sh vX.Y.Z [install-folder]
 #
@@ -65,7 +67,7 @@ fi
 
 cosign verify-blob \
   --bundle "$work/$asset.bundle" \
-  --certificate-identity-regexp '^https://github.com/Verdifax/verdifax-verify/' \
+  --certificate-identity "https://github.com/Verdifax/verdifax-verify/.github/workflows/release.yml@refs/tags/$version" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   "$work/$asset" >/dev/null 2>&1 || fail "Sigstore check failed: nothing was installed"
 

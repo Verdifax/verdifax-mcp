@@ -281,3 +281,94 @@ func TestNoSecretLeavesTheServer(t *testing.T) {
 		t.Fatalf("VERDIFAX_ variables reached the verifier: %s", childEnv)
 	}
 }
+
+// E-mcp-grant-04: the grants line the AI model reads must say what this
+// server does. Only the member-key tools outside the list are refused; the
+// feed-key, local-verifier and no-key tools still run.
+func TestCaseE_McpGrant04_GrantsLineNamesOnlyMemberKeyTools(t *testing.T) {
+	api := startAPI(t, func(e recorded) *answer {
+		if a := keyCheck(e, map[string]string{"X-Verdifax-Allowed-Tools": "get_record, list_records"}); a != nil {
+			return a
+		}
+		return &answer{status: 200, body: map[string]any{"ok": true, "events": []any{}, "next_after": 0, "has_more": false}}
+	})
+	cfg, grants, err := Prepare(context.Background(), envOf(map[string]string{"VERDIFAX_BASE_URL": api.url, "VERDIFAX_API_KEY": memberKey, "VERDIFAX_FEED_KEY": feedKey}))
+	must(t, err)
+	session := connect(t, cfg, grants, "test-client", "1")
+	instructions := session.InitializeResult().Instructions
+	if strings.Contains(instructions, "Tools outside that list are refused") {
+		t.Fatalf("the model is told every ungranted tool is refused: %s", instructions)
+	}
+	if !strings.Contains(instructions, "that uses the member key (VERDIFAX_API_KEY) is refused here before any request") ||
+		!strings.Contains(instructions, "does not limit the tools that use the feed key, the local verifier or no key") {
+		t.Fatalf("the grants line does not say which tools it limits: %s", instructions)
+	}
+	for name, uses := range contract.Implementation.Uses {
+		if uses == "api_key" || contains(grants.GrantedTools, name) {
+			continue
+		}
+		args := map[string]any{}
+		if name == "prepare_signoff" {
+			args = map[string]any{"kind": "record", "run_id": 1, "digest": strings.Repeat("c", 64), "decision": "approve"}
+		}
+		if name == "verify_record" || name == "verify_feed" {
+			continue // they need the stand-in verifier; the grant check never reaches them
+		}
+		if res := call(t, session, name, args); res.IsError && strings.Contains(textOf(res), "did not grant") {
+			t.Fatalf("%s uses %s and was refused for the grant list", name, uses)
+		}
+	}
+	if msg := errorText(t, call(t, session, "test_policy", map[string]any{"inputs": map[string]any{}, "document_hash": strings.Repeat("d", 64)})); !strings.Contains(msg, "did not grant test_policy") {
+		t.Fatal(msg)
+	}
+}
+
+// D-connector-02: the real server answers an owner key on GET /stats with
+// the text of internal/auth/auth.go errOwnerKeyCannotRun. The connector must
+// recognise it and say the key is an owner key.
+func TestCaseD_Connector02_OwnerKeyRealServerTextIsNamed(t *testing.T) {
+	const realServerText = "an account owner key manages the account and cannot use this route; use a member key, or the /account routes"
+	api := startAPI(t, func(e recorded) *answer {
+		return &answer{status: 403, body: map[string]any{"ok": false, "error": realServerText}}
+	})
+	r := NewRedactor(nil)
+	if _, err := CheckMemberKey(context.Background(), api.url, ownerKey, r); !isStartup(err, `^VERDIFAX_API_KEY is an account owner key\.`) {
+		t.Fatalf("owner key as VERDIFAX_API_KEY: %v", err)
+	}
+	if err := CheckFeedKey(context.Background(), api.url, ownerKey, r); !isStartup(err, `^VERDIFAX_FEED_KEY is an account owner key\.`) {
+		t.Fatalf("owner key as VERDIFAX_FEED_KEY: %v", err)
+	}
+}
+
+// E-mcp-clean-12: two keys that read the same once cleaned ("a" plus a
+// zero-width space, and "a") must never lose one value without notice. The
+// answer is refused, the same way on every run.
+func TestCaseE_McpClean12_KeysThatCleanAlikeAreRefused(t *testing.T) {
+	r := NewRedactor([]string{memberKey})
+	for i := 0; i < 200; i++ {
+		for _, in := range []map[string]any{
+			{"a\u200b": "first", "a": "second"},
+			{"nested": []any{map[string]any{"b\u202e": 1, "b": 2}}},
+			{memberKey: "one", "vfx_0123456789ab": "two"},
+		} {
+			out, err := r.Value(in)
+			var te *ToolError
+			if !errors.As(err, &te) || !strings.Contains(te.Message, "two keys that read the same") {
+				t.Fatalf("run %d: %v kept as %v, error %v", i, in, out, err)
+			}
+		}
+	}
+	if out, err := r.Value(map[string]any{"a": "first", "b\u200b": "second"}); err != nil || !reflect.DeepEqual(out, map[string]any{"a": "first", "b": "second"}) {
+		t.Fatalf("distinct keys: %v %v", out, err)
+	}
+	api := startAPI(t, func(e recorded) *answer {
+		if e.path == "/runs/7/artifacts" {
+			return &answer{status: 200, body: `{"a\u200b":"first","a":"second"}`}
+		}
+		return keyCheck(e, nil)
+	})
+	session := testConnect(t, &Config{BaseURL: api.url, APIKey: memberKey})
+	if msg := errorText(t, call(t, session, "get_record", map[string]any{"run_id": 7})); !strings.Contains(msg, `two keys that read the same, "a"`) {
+		t.Fatal(msg)
+	}
+}

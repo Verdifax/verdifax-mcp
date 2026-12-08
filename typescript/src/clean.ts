@@ -5,6 +5,7 @@
 // redaction, so a secret split by a hidden character is still caught.
 
 import { contract, type Range } from "./contract.js";
+import { ToolError } from "./errors.js";
 
 const SPACE: Range[] = contract.implementation.text_cleaning.replace_with_space;
 const REMOVE: Range[] = contract.implementation.text_cleaning.remove;
@@ -63,15 +64,30 @@ export class Redactor {
     return this.redact(cleanString(value));
   }
 
-  /** A copy of a JSON value with every string and key cleaned and redacted. */
+  /** A copy of a JSON value with every string and key cleaned and redacted.
+   *  Two keys of one object that read the same once cleaned and redacted
+   *  would leave only one value, so the answer is refused instead and
+   *  nothing is dropped without notice. */
   value(input: unknown): unknown {
     if (typeof input === "string") return this.text(input);
     if (Array.isArray(input)) return input.map((v) => this.value(v));
     if (input !== null && typeof input === "object") {
       const out: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(input as Record<string, unknown>)) out[this.text(k)] = this.value(v);
+      for (const [k, v] of Object.entries(input as Record<string, unknown>)) {
+        const key = this.text(k);
+        if (Object.prototype.hasOwnProperty.call(out, key)) throw new ToolError(sameKeyRefusal(key));
+        out[key] = this.value(v);
+      }
       return out;
     }
     return input;
   }
+}
+
+/** The refusal for two keys that read the same once cleaned and redacted. */
+export function sameKeyRefusal(key: string): string {
+  return (
+    `Refused: the answer holds two keys that read the same, ${JSON.stringify(key)}, ` +
+    "once hidden characters are removed and secrets hidden; this server does not pick one of their values"
+  );
 }

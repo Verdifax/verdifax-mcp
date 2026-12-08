@@ -20,7 +20,7 @@ classifiers = [
 # The official MCP SDK and the Verdifax SDK, at the exact versions the tests ran on.
 dependencies = [
     "mcp==2.3.0",
-    "verdifax[signing]==1.17.0",
+    "verdifax[signing]==1.19.0",
     "httpx>=0.28,<1",
     "jsonschema>=4.20,<5",
     "anyio>=4.9,<5",

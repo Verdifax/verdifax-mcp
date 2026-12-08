@@ -2,7 +2,8 @@
 
 import assert from "node:assert/strict";
 import { createPublicKey, createPrivateKey, verify } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -276,4 +277,69 @@ test("HTTP mode serves the same tools on this machine and checks the bearer toke
     await new Promise((r) => http.close(r));
   }
   assert.throws(() => startHttp({ host: "0.0.0.0", port: 0, newServer: () => createServer({ config: config(), grants: { grantedTools: null } }) }), StartupError);
+});
+
+test("E-mcp-vrec-23: a verifier replaced while the server runs is named by its new version", async () => {
+  const dir = workdir();
+  const bin = mkdtempSync(join(tmpdir(), "verdifax-mcp-bin-"));
+  const path = join(bin, "verdifax-verify");
+  const write = (version) => {
+    writeFileSync(`${path}.new`, `#!/bin/sh\nif [ "$1" = --version ]; then echo 'verdifax-verify version ${version}'; exit 0; fi\necho '{"all_passed":true}'\n`, { mode: 0o755 });
+    renameSync(`${path}.new`, path);
+  };
+  write("0.44.0");
+  const { client } = await connect({ config: config({ workdir: dir, verifierPath: path }), grants: { grantedTools: null } });
+  const first = (await client.callTool({ name: "verify_record", arguments: { path: "records/bundle.json" } })).structuredContent;
+  write("0.45.0");
+  const second = (await client.callTool({ name: "verify_record", arguments: { path: "records/bundle.json" } })).structuredContent;
+  assert.equal(first.verifier.version, "verdifax-verify version 0.44.0");
+  assert.equal(second.verifier.version, "verdifax-verify version 0.45.0");
+});
+
+// envelope.payload_hash the real server sealed for {"b":1,"a":2} and
+// {"a": 2, "b": 1}: the hash of the canonical form (case check M).
+const CANONICAL_PAYLOAD_HASH_FROM_SERVER = "d3626ac30a87e6f7a6428233b3c68299976865fa5508e4267c5415c76af7a772";
+
+// The payload hash the fixed verifier puts in the version 2 preimage:
+// payload_text_hash when the record seals it, otherwise envelope.payload_hash
+// (shared design, cause 1).
+function sealedPayloadHashForSignature(requestSignature, envelopePayloadHash) {
+  return requestSignature.payload_text_hash || envelopePayloadHash;
+}
+
+// D-connector-22 and E-mcp-seal-30 (TypeScript connector). The end-to-end
+// check against the real server and verifier is
+// go/tools_test.go:TestCaseE_McpSeal30_ServerSealedBundlesPassTheVerifier,
+// which DEPENDS ON CAUSE 1. Set VERDIFAX_MCP_CAPTURE_DIR to write each exact
+// body for the server replay.
+test("D-connector-22: a signed non-canonical JSON payload gives a record that verifies with payload_text_hash", async () => {
+  const seed = Buffer.from("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "hex");
+  const publicKey = createPublicKey(createPrivateKey({ key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), seed]), format: "der", type: "pkcs8" }));
+  for (const [name, payload] of [["json-noncanon", '{"b":1,"a":2}'], ["json-spaces", '{"a": 2, "b": 1}']]) {
+    const api = await fakeAPI((e) => (e.path === "/execute" ? { status: 200, body: { ok: true, run_id: 1, record_hash: "9".repeat(64) } } : keyCheck(e)));
+    try {
+      const args = { program_id: "a".repeat(64), route_id: "route-signed", registry_record_hash: "b".repeat(64), payload_text: payload };
+      const { client } = await connect(
+        { config: config({ baseURL: api.baseURL, apiKey: MEMBER_KEY, requestKey: seed }), grants: { grantedTools: null } },
+        { name: "Claude Code", version: "2.9.0" },
+      );
+      const res = await client.callTool({ name: "seal_decision", arguments: args });
+      assert.ok(!res.isError && res.structuredContent.signed === true, JSON.stringify(res));
+      const sentText = api.requests.find((r) => r.path === "/execute").body;
+      if (process.env.VERDIFAX_MCP_CAPTURE_DIR) writeFileSync(join(process.env.VERDIFAX_MCP_CAPTURE_DIR, `mcp-ts-${name}.json`), sentText);
+      const sent = JSON.parse(sentText);
+      assert.equal(JSON.parse(sent.signed_request).payload_text, payload);
+      const sealed = { ...sent.request_signature, body_hash: sha256Hex(sent.signed_request), payload_text_hash: sha256Hex(payload) };
+      const preimage = (payloadHash) =>
+        requestSignaturePreimageV2({
+          body_hash: sealed.body_hash, payload_hash: payloadHash, program_id: args.program_id, route_id: args.route_id,
+          registry_record_hash: args.registry_record_hash, ai_output_hash: "", signed_at: sealed.signed_at, nonce: sealed.nonce,
+        });
+      const signature = Buffer.from(sealed.signature, "base64");
+      assert.ok(verify(null, preimage(sealedPayloadHashForSignature(sealed, CANONICAL_PAYLOAD_HASH_FROM_SERVER)), publicKey, signature), name);
+      assert.ok(!verify(null, preimage(CANONICAL_PAYLOAD_HASH_FROM_SERVER), publicKey, signature), name);
+    } finally {
+      await api.close();
+    }
+  }
 });

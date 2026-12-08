@@ -347,3 +347,134 @@ func (b bearer) RoundTrip(r *http.Request) (*http.Response, error) {
 	r.Header.Set("Authorization", "Bearer "+b.token)
 	return http.DefaultTransport.RoundTrip(r)
 }
+
+// E-mcp-vrec-23: a verifier replaced in place while the server runs. The
+// answer must name the version of the program that ran.
+func TestCaseE_McpVrec23_ReplacedVerifierNamesTheNewVersion(t *testing.T) {
+	dir := makeWorkdir(t)
+	bin := t.TempDir()
+	path := filepath.Join(bin, "verdifax-verify")
+	write := func(version string) {
+		script := "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'verdifax-verify version " + version + "'; exit 0; fi\necho '{\"all_passed\":true}'\n"
+		must(t, os.WriteFile(path+".new", []byte(script), 0o755))
+		must(t, os.Rename(path+".new", path))
+	}
+	write("0.44.0")
+	session := testConnect(t, &Config{BaseURL: "http://127.0.0.1:9", Workdir: dir, VerifierPath: path})
+	first := structured(t, call(t, session, "verify_record", map[string]any{"path": "records/bundle.json"}))
+	write("0.45.0")
+	second := structured(t, call(t, session, "verify_record", map[string]any{"path": "records/bundle.json"}))
+	if got := first["verifier"].(map[string]any)["version"]; got != "verdifax-verify version 0.44.0" {
+		t.Fatalf("first answer names %v", got)
+	}
+	if got := second["verifier"].(map[string]any)["version"]; got != "verdifax-verify version 0.45.0" {
+		t.Fatalf("after the program was replaced, the answer names %v", got)
+	}
+}
+
+// canonicalPayloadHashFromServer is envelope.payload_hash the real server
+// sealed for {"b":1,"a":2} and {"a": 2, "b": 1}: the hash of the canonical
+// form {"a":2,"b":1} (case check M, sig-chain.log).
+const canonicalPayloadHashFromServer = "d3626ac30a87e6f7a6428233b3c68299976865fa5508e4267c5415c76af7a772"
+
+// sealedPayloadHashForSignature is the payload hash the fixed verifier puts
+// in the version 2 preimage: payload_text_hash when the record seals it,
+// otherwise envelope.payload_hash (shared design, cause 1).
+func sealedPayloadHashForSignature(requestSignature map[string]any, envelopePayloadHash string) string {
+	if h, _ := requestSignature["payload_text_hash"].(string); h != "" {
+		return h
+	}
+	return envelopePayloadHash
+}
+
+// D-connector-20 and E-mcp-seal-30 (Go connector): a signed seal_decision
+// whose payload_text is JSON not in canonical form. The connector signs the
+// exact text, so the record verifies only when the server seals
+// payload_text_hash (the hash of that exact text) and the verifier uses it.
+// This test builds the record's request_signature as the fixed server seals
+// it and checks the connector's signature the way the fixed verifier does.
+// Set VERDIFAX_MCP_CAPTURE_DIR to also write each exact body for the server
+// replay that TestCaseE_McpSeal30_ServerSealedBundlesPassTheVerifier reads.
+func TestCaseD_Connector20_NonCanonicalJSONSignedRecordVerifies(t *testing.T) {
+	seed, _ := hex.DecodeString("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+	public := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
+	for name, payload := range map[string]string{"json-noncanon": `{"b":1,"a":2}`, "json-spaces": `{"a": 2, "b": 1}`} {
+		var sent string
+		api := startAPI(t, func(e recorded) *answer {
+			if e.path == "/execute" {
+				sent = e.body
+				return &answer{status: 200, body: map[string]any{"ok": true, "run_id": 1, "record_hash": strings.Repeat("9", 64)}}
+			}
+			return keyCheck(e, nil)
+		})
+		session := connect(t, &Config{BaseURL: api.url, APIKey: memberKey, RequestKey: seed}, Grants{}, "Claude Code", "2.9.0")
+		args := map[string]any{"program_id": strings.Repeat("a", 64), "route_id": "route-signed", "registry_record_hash": strings.Repeat("b", 64), "payload_text": payload}
+		if res := structured(t, call(t, session, "seal_decision", args)); res["signed"] != true {
+			t.Fatalf("%s: not signed: %v", name, res)
+		}
+		if dir := os.Getenv("VERDIFAX_MCP_CAPTURE_DIR"); dir != "" {
+			must(t, os.WriteFile(filepath.Join(dir, "mcp-go-"+name+".json"), []byte(sent), 0o644))
+		}
+		var body struct {
+			SignedRequest    string         `json:"signed_request"`
+			RequestSignature map[string]any `json:"request_signature"`
+		}
+		must(t, json.Unmarshal([]byte(sent), &body))
+		var inner map[string]any
+		must(t, json.Unmarshal([]byte(body.SignedRequest), &inner))
+		if inner["payload_text"] != payload {
+			t.Fatalf("%s: the connector changed payload_text to %q", name, inner["payload_text"])
+		}
+		sealed := map[string]any{}
+		for k, v := range body.RequestSignature {
+			sealed[k] = v
+		}
+		sealed["body_hash"] = sha256Hex(body.SignedRequest)
+		sealed["payload_text_hash"] = sha256Hex(payload)
+		signature, _ := base64.StdEncoding.DecodeString(sealed["signature"].(string))
+		preimage := func(payloadHash string) []byte {
+			return requestSignaturePreimageV2(sealed["body_hash"].(string), payloadHash, args["program_id"].(string), args["route_id"].(string),
+				args["registry_record_hash"].(string), "", sealed["signed_at"].(string), sealed["nonce"].(string))
+		}
+		if !ed25519.Verify(public, preimage(sealedPayloadHashForSignature(sealed, canonicalPayloadHashFromServer)), signature) {
+			t.Fatalf("%s: the signature does not verify with payload_text_hash", name)
+		}
+		if ed25519.Verify(public, preimage(canonicalPayloadHashFromServer), signature) {
+			t.Fatalf("%s: the signature verifies with the canonical hash, so this payload does not test the cause", name)
+		}
+	}
+}
+
+// E-mcp-seal-30, D-connector-20, D-connector-21 and D-connector-22, end to
+// end. DEPENDS ON CAUSE 1: it passes only once the server seals
+// payload_text_hash and verdifax-verify uses it. Set
+// VERDIFAX_MCP_SIGNED_BUNDLES to a folder of bundle-mcp-<language>-<case>.json
+// files the real server sealed from the connectors' exact bodies, and
+// VERDIFAX_MCP_REAL_VERIFIER to a verdifax-verify built from source. Every
+// bundle must verify, the non-canonical JSON ones included.
+func TestCaseE_McpSeal30_ServerSealedBundlesPassTheVerifier(t *testing.T) {
+	dir, verifier := os.Getenv("VERDIFAX_MCP_SIGNED_BUNDLES"), os.Getenv("VERDIFAX_MCP_REAL_VERIFIER")
+	if dir == "" || verifier == "" {
+		t.Skip("VERDIFAX_MCP_SIGNED_BUNDLES and VERDIFAX_MCP_REAL_VERIFIER are not set")
+	}
+	bundles, _ := filepath.Glob(filepath.Join(dir, "bundle-mcp-*.json"))
+	if len(bundles) == 0 {
+		t.Fatalf("no bundle-mcp-*.json in %s", dir)
+	}
+	for _, bundle := range bundles {
+		t.Run(filepath.Base(bundle), func(t *testing.T) {
+			code, out, _, err := runProgram(context.Background(), verifier, []string{"--allow-unanchored", bundle})
+			must(t, err)
+			line := ""
+			for _, l := range strings.Split(out, "\n") {
+				if strings.Contains(l, "Request signature:") {
+					line = strings.TrimSpace(l)
+				}
+			}
+			t.Logf("exit=%d %s", code, line)
+			if code != 0 || !strings.HasPrefix(line, "Request signature: CONSISTENT") {
+				t.Fatalf("exit %d: %s", code, line)
+			}
+		})
+	}
+}

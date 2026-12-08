@@ -26,7 +26,8 @@ async def _run(argv: list[str]) -> None:
     if parsed.http:
         from .http_mode import serve_http
 
-        print(f"verdifax-mcp: listening on http://{parsed.host}:{parsed.port}{IMPL['http_mode']['path']}", file=sys.stderr)
+        host = f"[{parsed.host}]" if ":" in parsed.host else parsed.host
+        print(f"verdifax-mcp: listening on http://{host}:{parsed.port}{IMPL['http_mode']['path']}", file=sys.stderr)
         await serve_http(server, parsed.host, parsed.port, config.http_token)
         return
     from mcp.server.stdio import stdio_server

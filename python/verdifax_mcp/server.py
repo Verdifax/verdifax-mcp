@@ -6,7 +6,9 @@ grants, runs the handler, cleans and redacts the answer, and checks it
 against the contract's output schema before it is sent.
 """
 
+import functools
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -21,8 +23,38 @@ from .contract import CONTRACT, IMPL, TOOLS, tool_definition
 from .errors import ToolError
 from .tools import HANDLERS, Runtime
 
-_INPUT = {t["name"]: jsonschema.Draft202012Validator(t["inputSchema"]) for t in TOOLS}
-_OUTPUT = {t["name"]: jsonschema.Draft202012Validator(t["outputSchema"]) for t in TOOLS}
+
+@functools.lru_cache(maxsize=None)
+def ecma_pattern(pattern: str) -> "re.Pattern[str]":
+    """The contract's pattern compiled with ECMA-262 meaning, as JSON Schema
+    defines it and as the Go and TypeScript servers check it. Python's $
+    also matches before a final line feed, so "abc\\n" would pass
+    "^[a-z]+$"; each $ outside a character class becomes \\Z, which
+    matches only at the very end."""
+    out, i, in_class = [], 0, False
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "\\":
+            out.append(pattern[i : i + 2])
+            i += 2
+            continue
+        if ch == "[":
+            in_class = True
+        elif ch == "]":
+            in_class = False
+        out.append("\\Z" if ch == "$" and not in_class else ch)
+        i += 1
+    return re.compile("".join(out))
+
+
+def _pattern(validator: Any, pattern: str, instance: Any, schema: Any) -> Any:
+    if validator.is_type(instance, "string") and not ecma_pattern(pattern).search(instance):
+        yield jsonschema.ValidationError(f"{instance!r} does not match {pattern!r}")
+
+
+_Validator = jsonschema.validators.extend(jsonschema.Draft202012Validator, {"pattern": _pattern})
+_INPUT = {t["name"]: _Validator(t["inputSchema"]) for t in TOOLS}
+_OUTPUT = {t["name"]: _Validator(t["outputSchema"]) for t in TOOLS}
 _LISTED = [types.Tool.model_validate(t) for t in TOOLS]
 
 

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Mapping, Optional
 
 from verdifax import APIError, AsyncVerdifaxClient, VerdifaxError, pending_signoffs
+from verdifax import ConnectionError as VerdifaxConnectionError
 
 from .api import USER_AGENT, request, server_message
 from .config import Config
@@ -44,12 +45,15 @@ def _feed(rt: Runtime) -> AsyncVerdifaxClient:
     return AsyncVerdifaxClient(base_url=rt.config.base_url, api_key=rt.config.feed_key, user_agent=USER_AGENT)
 
 
-async def _sdk(call: Callable[[], Awaitable[Any]]) -> Any:
-    """Runs an SDK call and turns its errors into plain tool errors."""
+async def _sdk(call: Callable[[], Awaitable[Any]], rt: Runtime) -> Any:
+    """Runs an SDK call and turns its errors into plain tool errors. A request
+    that never reached the API is named as seal_decision names it."""
     try:
         return await call()
     except APIError as err:
         raise ToolError(f"The Verdifax API answered HTTP {err.status_code}: {err.message}") from None
+    except VerdifaxConnectionError:
+        raise ToolError(f"The Verdifax API at {rt.config.base_url} could not be reached") from None
     except VerdifaxError as err:
         raise ToolError(str(err)) from None
 
@@ -75,7 +79,9 @@ def _array(value: Any, what: str) -> list[Any]:
 async def get_record(args: dict[str, Any], rt: Runtime) -> dict[str, Any]:
     run_id = int(args["run_id"])
     async with _member(rt) as client:
-        text = await _sdk(lambda: client.get_run_artifacts(run_id))
+        text = await _sdk(lambda: client.get_run_artifacts(run_id), rt)
+    if len(text.encode("utf-8")) > IMPL["limits"]["max_answer_bytes"]:
+        raise ToolError("The Verdifax API's answer is larger than this server accepts")
     try:
         record = json.loads(text)
     except ValueError:
@@ -87,7 +93,7 @@ async def list_records(args: dict[str, Any], rt: Runtime) -> dict[str, Any]:
     limit = args.get("limit", 20)
     offset = args.get("offset", 0)
     async with _member(rt) as client:
-        page = await _sdk(lambda: client.list_runs(limit=limit, offset=offset))
+        page = await _sdk(lambda: client.list_runs(limit=limit, offset=offset), rt)
     return {
         "runs": [_plain(r) for r in page.runs],
         "total": page.total if isinstance(page.total, int) else None,
@@ -101,7 +107,7 @@ async def read_feed(args: dict[str, Any], rt: Runtime) -> dict[str, Any]:
     after = args.get("after", 0)
     limit = args.get("limit", 100)
     async with _feed(rt) as client:
-        page = _plain(await _sdk(lambda: client.get_signals(after=after, limit=limit)))
+        page = _plain(await _sdk(lambda: client.get_signals(after=after, limit=limit), rt))
     head = page.get("head")
     return {
         "after": after,
@@ -123,7 +129,14 @@ async def list_pending_signoffs(args: dict[str, Any], rt: Runtime) -> dict[str, 
         while True:
             if pages == max_pages:
                 raise ToolError(f"The feed holds more than {max_pages * limit} events; this tool does not answer from part of a feed")
-            page = await _sdk(lambda: client.get_signals(after=after, limit=limit))
+            try:
+                page = await _sdk(lambda: client.get_signals(after=after, limit=limit), rt)
+            except ToolError as err:
+                # The SDK refuses a page with no next_after before this tool
+                # sees it; it is named as the Go and TypeScript servers name it.
+                if str(err).endswith("returned no usable next_after"):
+                    raise ToolError("The Verdifax API's feed page names no next place") from None
+                raise
             pages += 1
             batch = page.get("events") or []
             events.extend(batch)
@@ -151,7 +164,7 @@ async def list_pending_signoffs(args: dict[str, Any], rt: Runtime) -> dict[str, 
 async def get_signoffs(args: dict[str, Any], rt: Runtime) -> dict[str, Any]:
     run_id = int(args["run_id"])
     async with _member(rt) as client:
-        listing = await _sdk(lambda: client.get_signoffs(run_id))
+        listing = await _sdk(lambda: client.get_signoffs(run_id), rt)
     return {"run_id": run_id, "signoffs": _array(_plain(listing), "a list of sign-offs"), "data_notice": NOTICE}
 
 
@@ -166,8 +179,13 @@ async def test_policy(args: dict[str, Any], rt: Runtime) -> dict[str, Any]:
         path = resolve_in_workdir(rt.config.workdir, args["document_path"], "document_path")
         if os.path.getsize(path) > IMPL["limits"]["max_policy_document_bytes"]:
             raise ToolError("document_path is larger than 1 MB")
-        with open(path, encoding="utf-8") as handle:
-            document = handle.read()
+        with open(path, "rb") as handle:
+            data = handle.read()
+        try:
+            document = data.decode("utf-8")
+        except UnicodeDecodeError:
+            # Replacing the bad bytes would test a policy that is not the file.
+            raise ToolError("document_path is not valid UTF-8, so it could not be sent unchanged") from None
     async with client:
         result = await _sdk(
             lambda: client.test_policy(
@@ -175,7 +193,8 @@ async def test_policy(args: dict[str, Any], rt: Runtime) -> dict[str, Any]:
                 document=document,
                 document_hash=None if has_path else args["document_hash"],
                 ai_output_declared=args.get("ai_output_declared") is True,
-            )
+            ),
+            rt,
         )
     return {
         "sealed": False,
@@ -206,11 +225,19 @@ async def seal_decision(args: dict[str, Any], rt: Runtime) -> dict[str, Any]:
     result = _object(answer.body, "a run result")
     record_hash = result.get("record_hash") if isinstance(result.get("record_hash"), str) and result.get("record_hash") else None
     run_id = result.get("run_id")
+    if isinstance(run_id, bool) or not isinstance(run_id, int) or run_id < 1:
+        run_id = None
+    if answer.status == 200 and run_id is None:
+        raise ToolError("The Verdifax API did not answer with a run result")
+    # completed only when the server answered 200 and its answer names no
+    # other outcome; a halted or refused run is not_completed.
+    said = result.get("outcome")
+    completed = answer.status == 200 and (said is None or said == "completed")
     return {
         "sealed": record_hash is not None,
-        "outcome": "completed" if answer.status == 200 else "not_completed",
+        "outcome": "completed" if completed else "not_completed",
         "http_status": answer.status,
-        "run_id": run_id if isinstance(run_id, int) and not isinstance(run_id, bool) else None,
+        "run_id": run_id,
         "record_hash": record_hash,
         "signed": signed_request is not None,
         "signed_request": signed_request,

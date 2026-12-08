@@ -12,8 +12,10 @@ import pytest
 from conftest import (
     FEED_KEY, MEMBER_KEY, OWNER_KEY, TESTDATA, connect, key_check, read_json, result_json, temp_dir,
 )
+from verdifax_mcp.api import check_feed_key
+from verdifax_mcp.clean import Redactor
 from verdifax_mcp.config import Config, load_config
-from verdifax_mcp.errors import StartupError
+from verdifax_mcp.errors import StartupError, ToolError
 from verdifax_mcp.server import Grants
 from verdifax_mcp.startup import prepare
 
@@ -195,3 +197,74 @@ async def test_no_secret_leaves_the_server(fake_api, workdir, verifier, monkeypa
 
 def test_grants_default_is_no_list() -> None:
     assert Grants().granted_tools is None
+
+
+@pytest.mark.anyio
+async def test_case_e_mcp_grant_04_grants_line_names_only_member_key_tools(fake_api) -> None:
+    """E-mcp-grant-04: the grants line the AI model reads must say what this
+    server does. Only member-key tools outside the list are refused; the
+    feed-key and no-key tools still run."""
+    api = fake_api(lambda e: key_check(e, {"X-Verdifax-Allowed-Tools": "get_record, list_records"}) or (200, {"ok": True, "events": [], "next_after": 0, "has_more": False}, {}))
+    config, grants = await prepare({"VERDIFAX_BASE_URL": api.base_url, "VERDIFAX_API_KEY": MEMBER_KEY, "VERDIFAX_FEED_KEY": FEED_KEY})
+    async with connect(config, grants) as client:
+        instructions = client.instructions
+        assert "Tools outside that list are refused" not in instructions, instructions
+        assert "that uses the member key (VERDIFAX_API_KEY) is refused here before any request" in instructions
+        assert "does not limit the tools that use the feed key, the local verifier or no key" in instructions
+        not_granted = {
+            "read_feed": {},
+            "list_pending_signoffs": {},
+            "prepare_signoff": {"kind": "record", "run_id": 1, "digest": "c" * 64, "decision": "approve"},
+        }
+        for name, args in not_granted.items():
+            res = await client.call_tool(name, args)
+            assert not (res.is_error and "did not grant" in res.content[0].text), name
+        refused = await client.call_tool("test_policy", {"inputs": {}, "document_hash": "d" * 64})
+    assert refused.is_error and "did not grant test_policy" in result_json(refused)["error"]
+
+
+@pytest.mark.anyio
+async def test_case_d_connector_02_owner_key_real_server_text_is_named(fake_api) -> None:
+    """D-connector-02: the real server answers an owner key on GET /stats with
+    the text of internal/auth/auth.go errOwnerKeyCannotRun; the connector must
+    say the key is an owner key."""
+    real_server_text = "an account owner key manages the account and cannot use this route; use a member key, or the /account routes"
+    api = fake_api(lambda e: (403, {"ok": False, "error": real_server_text}, {}))
+    with pytest.raises(StartupError, match=r"^VERDIFAX_API_KEY is an account owner key\."):
+        await prepare({"VERDIFAX_BASE_URL": api.base_url, "VERDIFAX_API_KEY": OWNER_KEY})
+    with pytest.raises(StartupError, match=r"^VERDIFAX_FEED_KEY is an account owner key\."):
+        await check_feed_key(api.base_url, OWNER_KEY, Redactor([]))
+
+
+@pytest.mark.anyio
+async def test_case_e_mcp_clean_12_keys_that_clean_alike_are_refused(fake_api) -> None:
+    """E-mcp-clean-12: two keys that read the same once cleaned must never
+    lose one value without notice; the answer is refused."""
+    redactor = Redactor([MEMBER_KEY])
+    for data in (
+        {"a\u200b": "first", "a": "second"},
+        {"nested": [{"b\u202e": 1, "b": 2}]},
+        {MEMBER_KEY: "one", "vfx_0123456789ab": "two"},
+    ):
+        with pytest.raises(ToolError, match="two keys that read the same"):
+            redactor.value(data)
+    assert redactor.value({"a": "first", "b\u200b": "second"}) == {"a": "first", "b": "second"}
+    api = fake_api(lambda e: (200, '{"a\\u200b":"first","a":"second"}', {}) if e["path"] == "/runs/7/artifacts" else key_check(e))
+    async with connect(Config(base_url=api.base_url, api_key=MEMBER_KEY)) as client:
+        res = await client.call_tool("get_record", {"run_id": 7})
+    assert res.is_error and 'two keys that read the same, "a"' in result_json(res)["error"]
+
+
+@pytest.mark.anyio
+async def test_case_e_mcp_par_23_pattern_fields_ending_in_a_line_feed_are_refused() -> None:
+    """E-mcp-par-23: a pattern ending in $ must not match before a final line
+    feed, as in Go and TypeScript."""
+    async with connect(Config(base_url="http://127.0.0.1:9")) as client:
+        for args in (
+            {"kind": "record", "run_id": 1, "digest": "c" * 64 + "\n", "decision": "approve"},
+            {"kind": "job", "run_id": 1, "digest": "c" * 64, "job_id": "abc\n", "decision": "approve"},
+        ):
+            res = await client.call_tool("prepare_signoff", args)
+            assert res.is_error and result_json(res)["error"].startswith("Refused:"), args
+        ok = await client.call_tool("prepare_signoff", {"kind": "job", "run_id": 1, "digest": "c" * 64, "job_id": "abc", "decision": "approve"})
+    assert not ok.is_error
