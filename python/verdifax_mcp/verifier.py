@@ -59,16 +59,21 @@ async def run_program(path: str, args: list[str]) -> tuple[int, str, str]:
     too_big = False
 
     async def collect(stream: asyncio.StreamReader, into: list[bytes]) -> None:
+        # Once the output is too big the program is killed and the rest of
+        # its output is read and dropped to the end: Python 3.11 counts the
+        # program as finished only when its pipes are read to the end.
         nonlocal size, too_big
         while True:
             chunk = await stream.read(65536)
             if not chunk:
                 return
+            if too_big:
+                continue
             size += len(chunk)
             if size > limit:
                 too_big = True
                 proc.kill()
-                return
+                continue
             into.append(chunk)
 
     out: list[bytes] = []
