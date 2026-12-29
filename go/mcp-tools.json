@@ -693,7 +693,7 @@
     {
       "name": "seal_decision",
       "title": "Seal a decision",
-      "description": "Seals one decision through Verdifax (POST /execute). The customer's active policy decides whether the run is allowed; the server seals a record, or a receipt when the policy refuses the run or a check halts it. This is the only tool that changes anything at Verdifax, and a sealed result cannot be unsealed. When a request key file is configured, the request is signed on this machine and the key never leaves it. The assistant's own name and version, as its MCP client declares them, are sealed in attested_context.client_name and attested_context.client_version, labelled declared, not verified: Verdifax does not check them. A string holding a control or zero-width character is refused, so nothing hidden is sealed.",
+      "description": "Seals one decision through Verdifax (POST /execute). The customer's active policy decides whether the run is allowed; the server seals a record, or a receipt when the policy, an account stop or the account's program check refuses the run or a check halts it. This is the only tool that changes anything at Verdifax, and a sealed result cannot be unsealed. When a request key file is configured, the request is signed on this machine and the key never leaves it. The assistant's own name and version, as its MCP client declares them, are sealed in attested_context.client_name and attested_context.client_version, labelled declared, not verified: Verdifax does not check them. A string holding a control or zero-width character is refused, so nothing hidden is sealed.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -953,7 +953,7 @@
               "completed",
               "not_completed"
             ],
-            "description": "completed: the run completed and its record is sealed. not_completed: the policy refused the run, a check halted it or it failed; the answer carries the receipt when one was sealed."
+            "description": "completed: the run completed and its record is sealed. not_completed: the policy, an account stop or the account's program check refused the run, a check halted it or it failed; the answer carries the receipt when one was sealed."
           },
           "http_status": {
             "type": "integer"
