@@ -186,9 +186,9 @@ For a web assistant your company runs, start it with `--http`:
 |---|---|---|
 | TypeScript | `@modelcontextprotocol/sdk` 1.32.2 | 2025-06-18 and 2025-11-25 (and older) |
 | Python | `mcp` 2.3.0 | 2025-06-18, 2025-11-25 and 2026-07-28 (and older) |
-| Go | `github.com/modelcontextprotocol/go-sdk` v1.8.0 | 2025-06-18, 2025-11-25 and 2026-07-28 (and older) |
+| Go | `github.com/modelcontextprotocol/go-sdk` v1.9.0 | 2025-06-18, 2025-11-25 and 2026-07-28 (and older) |
 
-Each is built on the Verdifax SDK of its language: `verdifax` on npm, `verdifax` on PyPI and `github.com/Verdifax/verdifax-sdk-go`, at 1.17.0.
+Each is built on the Verdifax SDK of its language: `verdifax` on npm, `verdifax` on PyPI and `github.com/Verdifax/verdifax-sdk-go`, at 1.23.2.
 
 ## Development
 
