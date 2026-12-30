@@ -46,7 +46,7 @@ Records can hold text written by anyone, including text that tries to give the a
 - **Signed on this machine.** When `VERDIFAX_REQUEST_KEY_FILE` is set, the request is signed here with signature version 2 over the exact text sent. The key never leaves this machine.
 - **The assistant's declared name and version.** They come from the MCP client's own `clientInfo`, are cleaned to printable ASCII of at most 128 bytes each, and are sealed in `attested_context.client_name` and `attested_context.client_version` as caller-declared setup facts. The tool's answer labels them `declared, not verified`. The assistant states them; Verdifax does not check them.
 - **A declared data-use basis, when given.** `policy_context.data_use` takes the customer's own short codes for purpose, basis and categories, and an optional keyed reference. Verdifax seals the declaration as made and does not check it.
-- **Verifier needed.** Records that carry `client_name`, `client_version` or `data_use` need `verdifax-verify` v0.38.0 or later; older releases refuse such a record instead of passing it.
+- **Verifier needed.** Records that carry `client_name`, `client_version` or `data_use` need the latest `verdifax-verify`; releases before v0.38.0 refuse such a record instead of passing it.
 
 ## Tools the key's owner granted
 
