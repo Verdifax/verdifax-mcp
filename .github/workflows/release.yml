@@ -44,7 +44,7 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+      - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ github.ref_name }}
           name: ${{ github.ref_name }}
@@ -88,7 +88,7 @@ jobs:
       - name: Generate SHA-256 checksum
         working-directory: dist
         run: sha256sum verdifax-mcp-${{ matrix.goos }}-${{ matrix.goarch }} > verdifax-mcp-${{ matrix.goos }}-${{ matrix.goarch }}.sha256
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       # Keyless signing: the signature is bound to this workflow's GitHub
       # OIDC identity and recorded on the public Sigstore log. No private
       # key exists to manage or leak.
@@ -97,7 +97,7 @@ jobs:
         env:
           COSIGN_YES: "true"
         run: cosign sign-blob --bundle verdifax-mcp-${{ matrix.goos }}-${{ matrix.goarch }}.bundle verdifax-mcp-${{ matrix.goos }}-${{ matrix.goarch }}
-      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+      - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ github.ref_name }}
           files: |
